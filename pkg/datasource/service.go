@@ -15,6 +15,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 
+	commonnet "github.com/longhorn/go-common-libs/net"
 	repclient "github.com/longhorn/longhorn-engine/pkg/replica/client"
 
 	"github.com/longhorn/backing-image-manager/api"
@@ -47,6 +48,7 @@ type Service struct {
 	sourceType       types.DataSourceType
 	parameters       map[string]string
 	credential       map[string]string
+	ipFamily         commonnet.IPFamily
 	resolvePodIP     util.PodIPResolver
 	expectedChecksum string
 
@@ -55,7 +57,7 @@ type Service struct {
 }
 
 func LaunchService(ctx context.Context, cancel context.CancelFunc,
-	syncListenAddr, checksum, sourceType, name, uuid, diskPathInContainer string,
+	syncListenAddr string, ipFamily commonnet.IPFamily, checksum, sourceType, name, uuid, diskPathInContainer string,
 	parameters map[string]string, credential map[string]string, resolvePodIP util.PodIPResolver) (*Service, error) {
 	if resolvePodIP == nil {
 		return nil, errors.New("pod IP resolver is required")
@@ -91,6 +93,7 @@ func LaunchService(ctx context.Context, cancel context.CancelFunc,
 		parameters:       parameters,
 		credential:       credential,
 		expectedChecksum: checksum,
+		ipFamily:         ipFamily,
 		resolvePodIP:     resolvePodIP,
 
 		syncListenAddr: syncListenAddr,
@@ -123,6 +126,7 @@ func LaunchService(ctx context.Context, cancel context.CancelFunc,
 			"diskUUID":         s.diskUUID,
 			"parameters":       s.parameters,
 			"expectedChecksum": s.expectedChecksum,
+			"ipFamily":         s.ipFamily,
 		},
 	)
 
@@ -150,7 +154,7 @@ func (s *Service) init() (err error) {
 	case types.DataSourceTypeUpload:
 		return s.prepareForUpload()
 	case types.DataSourceTypeExportFromVolume:
-		return s.exportFromVolume(s.parameters)
+		return s.exportFromVolume(s.parameters, types.DefaultVolumeExportReceiverPort)
 	case types.DataSourceTypeRestore:
 		return s.restoreFromBackupURL()
 	case types.DataSourceTypeClone:
@@ -270,7 +274,7 @@ func (s *Service) prepareForUpload() (err error) {
 	return nil
 }
 
-func (s *Service) exportFromVolume(parameters map[string]string) error {
+func (s *Service) exportFromVolume(parameters map[string]string, receiverPort int32) error {
 	snapshotName := parameters[types.DataSourceTypeExportFromVolumeParameterSnapshotName]
 	if snapshotName == "" {
 		return fmt.Errorf("snapshot name is not specified during volume exporting")
@@ -301,13 +305,13 @@ func (s *Service) exportFromVolume(parameters map[string]string) error {
 	}
 
 	// TODO: Use the storage IP of the sync service after launching the separate sync server pod.
-	storageIP, err := s.resolvePodIP()
+	storageIP, err := s.resolvePodIP(s.ipFamily)
 	if err != nil {
 		return errors.Wrapf(err, "failed to get an available ip during volume export")
 	}
 	s.log.Infof("DataSource Service: export volume via %v", storageIP)
 
-	if err := s.syncClient.Receive(s.filePath, s.uuid, s.diskUUID, s.expectedChecksum, fileType, types.DefaultVolumeExportReceiverPort, size, dataEngine); err != nil {
+	if err := s.syncClient.Receive(s.filePath, s.uuid, s.diskUUID, s.expectedChecksum, fileType, int(receiverPort), size, dataEngine); err != nil {
 		return err
 	}
 
@@ -324,7 +328,7 @@ func (s *Service) exportFromVolume(parameters map[string]string) error {
 			senderErr = errors.Wrapf(err, "failed to get replica client %v", senderAddress)
 			return
 		}
-		if err := replicaClient.ExportVolume(snapshotName, storageIP, types.DefaultVolumeExportReceiverPort, true, timeout); err != nil {
+		if err := replicaClient.ExportVolume(snapshotName, storageIP, receiverPort, true, timeout); err != nil {
 			senderErr = errors.Wrapf(err, "failed to export volume snapshot %v", snapshotName)
 			return
 		}
