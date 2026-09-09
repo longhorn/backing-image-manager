@@ -1,8 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"maps"
+	"strings"
 	"testing"
+
+	"github.com/urfave/cli/v3"
 )
 
 func TestParseSliceToMapRejectsItemWithoutSeparator(t *testing.T) {
@@ -51,5 +55,18 @@ func TestParseSliceToMapKeepsValueVerbatim(t *testing.T) {
 	}
 	if !maps.Equal(res, expected) {
 		t.Fatalf("parseSliceToMap(%q) = %q, want %q", input, res, expected)
+	}
+}
+
+func TestDataSourceCmdRejectsInvalidIPFamily(t *testing.T) {
+	command := DataSourceCmd()
+	// The real action exits the process on an error.
+	command.Action = func(_ context.Context, c *cli.Command) error {
+		return dataSource(c)
+	}
+
+	err := command.Run(t.Context(), []string{"data-source", "--ip-family", "ipv5"})
+	if err == nil || !strings.Contains(err.Error(), `invalid IP family "ipv5"`) {
+		t.Fatalf("data-source --ip-family ipv5 error = %v, want an invalid IP family error", err)
 	}
 }
