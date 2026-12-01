@@ -56,7 +56,25 @@ func main() {
 			VersionCmd(),
 		},
 	}
+
+	_ = a.Walk(func(command *cli.Command) error {
+		// Keep v1 semantics: slice flag values (e.g. --credential NO_PROXY=a,b) must not be split on commas.
+		command.DisableSliceFlagSeparator = true
+		if len(command.Commands) > 0 {
+			command.CommandNotFound = cmdNotFound
+		} else {
+			// Keep v1 semantics: a leaf command treats a "help" argument as a plain argument, not a help subcommand.
+			command.HideHelpCommand = true
+		}
+		return nil
+	})
+
 	if err := a.Run(context.Background(), os.Args); err != nil {
 		logrus.Fatal("Error when executing command: ", err)
 	}
+}
+
+// cmdNotFound must exit on its own: urfave/cli v3 exits 0 once CommandNotFound returns.
+func cmdNotFound(ctx context.Context, c *cli.Command, command string) {
+	logrus.Fatalf("Unrecognized command: %s", command)
 }

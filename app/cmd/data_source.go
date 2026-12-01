@@ -88,10 +88,14 @@ func dataSource(c *cli.Command) error {
 
 func parseSliceToMap(sli []string) (map[string]string, error) {
 	res := map[string]string{}
-	for _, s := range sli {
+	for i, s := range sli {
 		// backupURL parameter could be:
 		// backup-url=s3://backupbucket@us-east-1/?backingImage=parrot
 		kvPair := strings.SplitN(s, "=", 2)
+		if len(kvPair) != 2 {
+			// Do not echo the item: it may hold a credential value.
+			return nil, fmt.Errorf("invalid slice input at index %d due to the missing key-value separator '='", i)
+		}
 		if kvPair[0] == "" {
 			return nil, fmt.Errorf("invalid slice input %v due to the empty key", kvPair)
 		}
