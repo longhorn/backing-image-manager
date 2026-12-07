@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -299,7 +300,7 @@ func TestSyncUsesConfiguredIPFamily(t *testing.T) {
 	t.Fatal("timed out waiting for IPv6 Sync transfer")
 }
 
-func TestSyncReleasesPortAfterResolverFailure(t *testing.T) {
+func TestSyncResolverFailureStartsNoReceiver(t *testing.T) {
 	const (
 		biName = "sync-resolver-failure"
 		biUUID = "sync-resolver-failure-uuid"
@@ -308,8 +309,10 @@ func TestSyncReleasesPortAfterResolverFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	diskPath := t.TempDir()
+	var receiveRequests atomic.Int32
 	syncServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Method == http.MethodPost {
+			receiveRequests.Add(1)
 			writer.WriteHeader(http.StatusOK)
 			return
 		}
@@ -337,35 +340,33 @@ func TestSyncReleasesPortAfterResolverFailure(t *testing.T) {
 		},
 		FromAddress: "127.0.0.1:1",
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		t.Fatal("Sync succeeded, want an error when the pod IP cannot be resolved")
+	}
+	if code := status.Code(err); code != codes.Internal {
+		t.Fatalf("Sync error code = %v, want %v (error: %v)", code, codes.Internal, err)
+	}
+	if !strings.Contains(err.Error(), resolverErr.Error()) {
+		t.Fatalf("Sync error = %v, want it to contain %q", err, resolverErr)
+	}
+	if got := receiveRequests.Load(); got != 0 {
+		t.Fatalf("receive requests = %d, want 0", got)
 	}
 
-	var ownedStart, ownedEnd int32
-	owned := false
+	// The only port in the range must be free at once: Sync must not
+	// allocate it when the resolution fails.
+	start, end, err := manager.allocatePorts(1)
+	if err != nil {
+		t.Fatalf("port is not free after resolver failure: %v", err)
+	}
 	t.Cleanup(func() {
-		if !owned {
-			return
-		}
-		if err := manager.releasePorts(ownedStart, ownedEnd); err != nil {
+		if err := manager.releasePorts(start, end); err != nil {
 			t.Error(err)
 		}
 	})
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		start, end, err := manager.allocatePorts(1)
-		if err == nil {
-			ownedStart, ownedEnd = start, end
-			owned = true
-			if start != 39011 || end != 39011 {
-				t.Fatalf("allocated range = %d-%d, want 39011-39011", start, end)
-			}
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	if start != 39011 || end != 39011 {
+		t.Fatalf("allocated range = %d-%d, want 39011-39011", start, end)
 	}
-	t.Fatal("timed out waiting for the port to be released after resolver failure")
 }
 
 func Test(t *testing.T) { TestingT(t) }

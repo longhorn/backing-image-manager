@@ -332,6 +332,14 @@ func (m *Manager) Sync(ctx context.Context, req *rpc.SyncRequest) (resp *rpc.Bac
 		}
 	}()
 
+	// Resolve the receiver address before a port is allocated and the
+	// receiver starts. A receiver that no sender can reach keeps its port
+	// until its idle timeout, which is longer than the port release wait.
+	toIP, err := m.resolvePodIP(m.ipFamily)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to resolve the pod IP for IP family %v: %v", m.ipFamily, err)
+	}
+
 	port, _, err := m.allocatePorts(1)
 	if err != nil {
 		return nil, err
@@ -382,10 +390,6 @@ func (m *Manager) Sync(ctx context.Context, req *rpc.SyncRequest) (resp *rpc.Bac
 			return
 		}
 
-		toIP, err := m.resolvePodIP(m.ipFamily)
-		if err != nil {
-			return
-		}
 		toAddress := net.JoinHostPort(toIP, strconv.Itoa(int(port)))
 		// sender.Send is a non-blocking call
 		sender := client.NewBackingImageManagerClient(req.FromAddress)
