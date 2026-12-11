@@ -21,6 +21,7 @@ import (
 
 	butil "github.com/longhorn/backupstore/util"
 	lhbitmap "github.com/longhorn/go-common-libs/bitmap"
+	commonnet "github.com/longhorn/go-common-libs/net"
 	rpc "github.com/longhorn/types/pkg/generated/bimrpc"
 
 	"github.com/longhorn/backing-image-manager/api"
@@ -36,6 +37,7 @@ type Manager struct {
 	ctx context.Context
 
 	syncAddress  string
+	ipFamily     commonnet.IPFamily
 	diskUUID     string
 	diskPath     string
 	resolvePodIP util.PodIPResolver
@@ -59,7 +61,7 @@ type Manager struct {
 	log logrus.FieldLogger
 }
 
-func NewManager(ctx context.Context, syncAddress, diskUUID, diskPath, portRange string, resolvePodIP util.PodIPResolver) (*Manager, error) {
+func NewManager(ctx context.Context, syncAddress string, ipFamily commonnet.IPFamily, diskUUID, diskPath, portRange string, resolvePodIP util.PodIPResolver) (*Manager, error) {
 	if resolvePodIP == nil {
 		return nil, errors.New("pod IP resolver is required")
 	}
@@ -80,6 +82,7 @@ func NewManager(ctx context.Context, syncAddress, diskUUID, diskPath, portRange 
 		ctx: ctx,
 
 		syncAddress:  syncAddress,
+		ipFamily:     ipFamily,
 		diskUUID:     diskUUID,
 		diskPath:     diskPath,
 		resolvePodIP: resolvePodIP,
@@ -329,6 +332,14 @@ func (m *Manager) Sync(ctx context.Context, req *rpc.SyncRequest) (resp *rpc.Bac
 		}
 	}()
 
+	// Resolve the receiver address before a port is allocated and the
+	// receiver starts. A receiver that no sender can reach keeps its port
+	// until its idle timeout, which is longer than the port release wait.
+	toIP, err := m.resolvePodIP(m.ipFamily)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to resolve the pod IP for IP family %v: %v", m.ipFamily, err)
+	}
+
 	port, _, err := m.allocatePorts(1)
 	if err != nil {
 		return nil, err
@@ -341,7 +352,7 @@ func (m *Manager) Sync(ctx context.Context, req *rpc.SyncRequest) (resp *rpc.Bac
 			log.Errorf("Backing Image Manager: failed to wait for the HTTP server using port %v stopped, cannot release the port", port)
 			return
 		}
-		if err := m.releasePorts(port, port+1); err != nil {
+		if err := m.releasePorts(port, port); err != nil {
 			log.WithError(err).Errorf("Backing Image Manager: failed to release port %v after syncing backing image", port)
 		}
 		log.Infof("Backing Image Manager: released port %v after syncing", port)
@@ -355,6 +366,7 @@ func (m *Manager) Sync(ctx context.Context, req *rpc.SyncRequest) (resp *rpc.Bac
 
 	go func() {
 		var biResp *rpc.BackingImageResponse
+		var err error
 
 		defer func() {
 			if err != nil {
@@ -378,16 +390,11 @@ func (m *Manager) Sync(ctx context.Context, req *rpc.SyncRequest) (resp *rpc.Bac
 			return
 		}
 
-		toIP, err := m.resolvePodIP()
-		if err != nil {
-			return
-		}
 		toAddress := net.JoinHostPort(toIP, strconv.Itoa(int(port)))
-
 		// sender.Send is a non-blocking call
 		sender := client.NewBackingImageManagerClient(req.FromAddress)
 		if err = sender.Send(req.Spec.Name, req.Spec.Uuid, toAddress); err != nil {
-			err = errors.Wrapf(err, "sender failed to request backing image sending to %v", toAddress) // nolint:ineffassign,staticcheck
+			err = errors.Wrapf(err, "sender failed to request backing image sending to %v", toAddress)
 			return
 		}
 
