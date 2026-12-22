@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
 
@@ -34,7 +35,7 @@ func DataSourceCmd() *cli.Command {
 			&cli.StringFlag{
 				Name:  "ip-family",
 				Value: string(commonnet.IPFamilyUnspecified),
-				Usage: "IP address family used by data source transfers; omitted selects automatically",
+				Usage: "IP family for internal transfer addresses (empty, ipv4, or ipv6)",
 			},
 			&cli.StringFlag{
 				Name:  "name",
@@ -76,7 +77,7 @@ func dataSource(c *cli.Command) error {
 
 	ipFamily, err := commonnet.ParseIPFamily(c.String("ip-family"))
 	if err != nil {
-		return err
+		return errors.Wrap(err, "invalid --ip-family")
 	}
 
 	listen := c.String("listen")

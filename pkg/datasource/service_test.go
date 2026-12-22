@@ -1,15 +1,14 @@
 package datasource
 
 import (
-	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strconv"
-	"syscall"
 	"testing"
 	"time"
 
@@ -17,16 +16,12 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 
-	"github.com/longhorn/sparse-tools/sparse"
-
 	commonnet "github.com/longhorn/go-common-libs/net"
 	enginerpc "github.com/longhorn/types/pkg/generated/enginerpc"
 
 	"github.com/longhorn/backing-image-manager/pkg/client"
 	"github.com/longhorn/backing-image-manager/pkg/types"
 	"github.com/longhorn/backing-image-manager/pkg/util"
-
-	filesync "github.com/longhorn/backing-image-manager/pkg/sync"
 )
 
 func TestLaunchServiceRejectsNilPodIPResolver(t *testing.T) {
@@ -36,147 +31,136 @@ func TestLaunchServiceRejectsNilPodIPResolver(t *testing.T) {
 	}
 }
 
-type volumeExportSender struct {
-	enginerpc.UnimplementedSyncAgentServiceServer
-	filePath string
+// ipv6PodIPResolver returns a resolver that reports a test error for a family
+// other than IPv6, and returns ip and err for IPv6.
+func ipv6PodIPResolver(t *testing.T, ip string, err error) util.PodIPResolver {
+	t.Helper()
+	return func(family commonnet.IPFamily) (string, error) {
+		t.Helper()
+		if family != commonnet.IPFamilyIPv6 {
+			t.Errorf("resolver IP family = %q, want %q", family, commonnet.IPFamilyIPv6)
+			return "", fmt.Errorf("unexpected IP family %q", family)
+		}
+		return ip, err
+	}
 }
 
-func (s *volumeExportSender) VolumeExport(_ context.Context, req *enginerpc.VolumeExportRequest) (*emptypb.Empty, error) {
-	address := net.JoinHostPort(req.Host, strconv.Itoa(int(req.Port)))
-	if err := sparse.SyncFile(s.filePath, address, int(req.FileSyncHttpClientTimeout), false, false); err != nil {
-		return nil, err
+// exportFromVolumeParameters returns the export-from-volume parameters for
+// the replica at senderAddress.
+func exportFromVolumeParameters(t *testing.T, senderAddress string) map[string]string {
+	t.Helper()
+	return map[string]string{
+		types.DataSourceTypeExportFromVolumeParameterSnapshotName:              "snapshot",
+		types.DataSourceTypeExportFromVolumeParameterSenderAddress:             senderAddress,
+		types.DataSourceTypeExportFromVolumeParameterVolumeSize:                "0",
+		types.DataSourceTypeExportFromVolumeParameterFileSyncHTTPClientTimeout: "60",
+		types.DataSourceTypeParameterDataEngine:                                types.DataEnginev1,
+	}
+}
+
+type recordingVolumeExportSender struct {
+	enginerpc.UnimplementedSyncAgentServiceServer
+	requests chan *enginerpc.VolumeExportRequest
+}
+
+func (s *recordingVolumeExportSender) VolumeExport(_ context.Context, req *enginerpc.VolumeExportRequest) (*emptypb.Empty, error) {
+	select {
+	case s.requests <- req:
+	default:
 	}
 	return &emptypb.Empty{}, nil
 }
 
 func TestExportFromVolumeUsesConfiguredIPFamily(t *testing.T) {
-	ipv6Listener, err := net.Listen("tcp6", "[::1]:0")
-	if errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EAFNOSUPPORT) {
-		t.Skipf("IPv6 loopback is not available: %v", err)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ipv6Listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	const (
+		receiverPort = 30001
+		// A documentation address: the stub sender records it and never
+		// dials it.
+		podIP = "2001:db8::10"
+	)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	syncServer := httptest.NewUnstartedServer(nil)
-	syncService, err := filesync.InitService(ctx, syncServer.Listener.Addr().String(), &filesync.HTTPHandler{})
-	if err != nil {
-		syncServer.Close()
-		t.Fatal(err)
-	}
-	syncServer.Config.Handler = filesync.NewRouter(syncService)
-	syncServer.Start()
+	// The sync server stub accepts the receive request and starts no
+	// receiver.
+	receivePorts := make(chan string, 1)
+	syncServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method == http.MethodPost {
+			select {
+			case receivePorts <- request.URL.Query().Get("port"):
+			default:
+			}
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
 	t.Cleanup(syncServer.Close)
 
-	filePath := filepath.Join(t.TempDir(), "export-from-volume")
-	data := make([]byte, 512)
-	for i := range data {
-		data[i] = byte(i % 251)
-	}
-	if err := os.WriteFile(filePath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	checksum, err := util.GetFileChecksum(filePath)
+	// The replica client sends the export request to the sync agent port,
+	// which is the replica port + 2.
+	syncAgentListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	replicaListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	replicaPort := replicaListener.Addr().(*net.TCPAddr).Port
-	replicaServer := grpc.NewServer()
-	enginerpc.RegisterSyncAgentServiceServer(replicaServer, &volumeExportSender{filePath: filePath})
+	syncAgentPort := syncAgentListener.Addr().(*net.TCPAddr).Port
+	sender := &recordingVolumeExportSender{requests: make(chan *enginerpc.VolumeExportRequest, 1)}
+	syncAgentServer := grpc.NewServer()
+	enginerpc.RegisterSyncAgentServiceServer(syncAgentServer, sender)
+	serveErr := make(chan error, 1)
 	go func() {
-		_ = replicaServer.Serve(replicaListener)
+		serveErr <- syncAgentServer.Serve(syncAgentListener)
 	}()
-	defer replicaServer.Stop()
-
-	receiverListener, err := net.Listen("tcp", ":0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	receiverPort := receiverListener.Addr().(*net.TCPAddr).Port
-	if err := receiverListener.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	destinationPath := filepath.Join(t.TempDir(), "received")
-	service := &Service{
-		ctx:              ctx,
-		filePath:         destinationPath,
-		uuid:             "export-from-volume-uuid",
-		diskUUID:         "export-from-volume-disk",
-		expectedChecksum: checksum,
-		log:              logrus.New(),
-		ipFamily:         commonnet.IPFamilyIPv6,
-		resolvePodIP: func(family commonnet.IPFamily) (string, error) {
-			if family == commonnet.IPFamilyIPv6 {
-				return "::1", nil
-			}
-			return "", errors.New("IPv6 family is required")
-		},
-		syncClient: client.SyncClient{Remote: syncServer.Listener.Addr().String()},
-	}
-	parameters := map[string]string{
-		types.DataSourceTypeExportFromVolumeParameterSnapshotName:              "snapshot",
-		types.DataSourceTypeExportFromVolumeParameterSenderAddress:             net.JoinHostPort("127.0.0.1", strconv.Itoa(replicaPort-2)),
-		types.DataSourceTypeExportFromVolumeParameterVolumeSize:                strconv.Itoa(len(data)),
-		types.DataSourceTypeExportFromVolumeParameterFileSyncHTTPClientTimeout: "60",
-		types.DataSourceTypeParameterDataEngine:                                types.DataEnginev1,
-	}
-
-	if err := service.exportFromVolume(parameters, int32(receiverPort)); err != nil {
-		t.Fatal(err)
-	}
-
-	deadline := time.Now().Add(10 * time.Second)
-	ready := false
-	for time.Now().Before(deadline) {
-		info, err := service.syncClient.Get(destinationPath)
-		if err == nil && info.State == string(types.StateReady) {
-			ready = true
-			break
+	// GracefulStop lets the volume export request return before the server
+	// stops.
+	t.Cleanup(func() {
+		syncAgentServer.GracefulStop()
+		if err := <-serveErr; err != nil {
+			t.Errorf("sync agent server failed: %v", err)
 		}
-		time.Sleep(100 * time.Millisecond)
+	})
+
+	service := &Service{
+		ctx:          ctx,
+		filePath:     filepath.Join(t.TempDir(), "received"),
+		uuid:         "export-from-volume-uuid",
+		diskUUID:     "export-from-volume-disk",
+		log:          logrus.New(),
+		ipFamily:     commonnet.IPFamilyIPv6,
+		resolvePodIP: ipv6PodIPResolver(t, podIP, nil),
+		syncClient:   client.SyncClient{Remote: syncServer.Listener.Addr().String()},
 	}
-	if !ready {
-		t.Fatal("timed out waiting for IPv6 volume export")
-	}
-	received, err := os.ReadFile(destinationPath)
-	if err != nil {
+	parameters := exportFromVolumeParameters(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(syncAgentPort-2)))
+
+	if err := service.exportFromVolume(parameters, receiverPort); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(received, data) {
-		t.Fatalf("exported content = %q, want %q", received, data)
+	select {
+	case port := <-receivePorts:
+		if port != strconv.Itoa(receiverPort) {
+			t.Errorf("receiver port = %q, want %d", port, receiverPort)
+		}
+	default:
+		t.Error("exportFromVolume sent no receive request")
+	}
+
+	var req *enginerpc.VolumeExportRequest
+	select {
+	case req = <-sender.requests:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the volume export request")
+	}
+	if req.Host != podIP || req.Port != receiverPort {
+		t.Errorf("volume export address = %q port %d, want %q port %d", req.Host, req.Port, podIP, receiverPort)
 	}
 }
 
 func TestExportFromVolumePreservesResolverError(t *testing.T) {
 	resolverErr := errors.New("no usable IPv6 address")
 	service := &Service{
-		ipFamily: commonnet.IPFamilyIPv6,
-		resolvePodIP: func(family commonnet.IPFamily) (string, error) {
-			if family != commonnet.IPFamilyIPv6 {
-				return "", errors.New("IPv6 family is required")
-			}
-			return "", resolverErr
-		},
+		ipFamily:     commonnet.IPFamilyIPv6,
+		resolvePodIP: ipv6PodIPResolver(t, "", resolverErr),
 	}
-	parameters := map[string]string{
-		types.DataSourceTypeExportFromVolumeParameterSnapshotName:              "snapshot",
-		types.DataSourceTypeExportFromVolumeParameterSenderAddress:             "127.0.0.1:9502",
-		types.DataSourceTypeExportFromVolumeParameterVolumeSize:                "0",
-		types.DataSourceTypeExportFromVolumeParameterFileSyncHTTPClientTimeout: "60",
-	}
+	parameters := exportFromVolumeParameters(t, "127.0.0.1:9502")
 
 	err := service.exportFromVolume(parameters, types.DefaultVolumeExportReceiverPort)
 	if !errors.Is(err, resolverErr) {
