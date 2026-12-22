@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
 
@@ -43,7 +44,7 @@ func StartCmd() *cli.Command {
 			&cli.StringFlag{
 				Name:  "ip-family",
 				Value: "",
-				Usage: "Specify the IP family for advertised internal transfer addresses",
+				Usage: "IP family for internal transfer addresses (empty, ipv4, or ipv6)",
 			},
 		},
 		Action: func(ctx context.Context, c *cli.Command) error {
@@ -62,7 +63,7 @@ func start(c *cli.Command) error {
 	portRange := c.String("port-range")
 	ipFamily, err := commonnet.ParseIPFamily(c.String("ip-family"))
 	if err != nil {
-		return err
+		return errors.Wrap(err, "invalid --ip-family")
 	}
 
 	diskUUIDInFile, err := util.GetDiskConfig(types.DiskPathInContainer)
